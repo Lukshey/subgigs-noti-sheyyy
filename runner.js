@@ -25,6 +25,7 @@ const UA =
 let context = null;
 let page = null;
 let lastHud = '';
+let lastHudAt = 0;
 let startedAt = 0;
 let restarting = false;
 let siteDown = false;
@@ -155,6 +156,7 @@ function onNotify(title, text) {
 function onHud(text) {
   if (text === lastHud) return;
   lastHud = text;
+  lastHudAt = Date.now();
   log(`[hud] ${text}`);
   for (const bad of ['LOGIN FAILED', 'SET LOGIN', 'LOGIN REJECTED']) {
     if (text.includes(bad) && !warnedOnce.has(bad)) {
@@ -317,8 +319,10 @@ async function restart() {
   }
 }
 
+// A login takes seconds. A badge that has said "renewing" for longer is stuck, and must
+// not keep holding off the watchdog's page reset and browser refresh.
 function busy() {
-  return /AUTO LOGIN|RENEWING/.test(lastHud);
+  return /AUTO LOGIN|RENEWING/.test(lastHud) && Date.now() - lastHudAt < 3 * 60 * 1000;
 }
 
 async function watchdog() {
