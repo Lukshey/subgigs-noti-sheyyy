@@ -14,6 +14,7 @@ const TG_API = (process.env.TELEGRAM_API || 'https://api.telegram.org').replace(
 const NTFY_TOPIC = String(process.env.NTFY_TOPIC || '').trim();
 const NTFY_SERVER = (process.env.NTFY_SERVER || 'https://ntfy.sh').replace(/\/+$/, '');
 const RESTART_HOURS = Number(process.env.RESTART_HOURS ?? 6);
+const REFRESH_REPORT_MS = Number(process.env.REFRESH_REPORT_MS ?? 45000);
 const STATUS_EVERY_MIN = Number(process.env.STATUS_EVERY_MIN ?? 0);
 const TG_VERBOSE = process.env.TELEGRAM_VERBOSE === '1';
 // shown under every message, so a second copy of the bot using the same Telegram token can be told apart
@@ -32,6 +33,10 @@ let startedAt = 0;
 let restarting = false;
 let siteDown = false;
 let siteReloads = 0;
+// the host's "could not verify your browser" page
+const BLOCKED_RE = /Failed to verify your browser|Vercel Security Checkpoint/i;
+let blockedChecks = 0;
+let blocked = false;
 const warnedOnce = new Set();
 const processStartedAt = Date.now();
 const stats = { alerts: 0, lastAlert: null, restarts: 0 };
@@ -105,7 +110,7 @@ async function sendStatus(reason) {
   try { url = page && !page.isClosed() ? new URL(page.url()).pathname : 'no page'; } catch (e) {}
   const caption = [
     `SubsGigs bot — ${reason}`,
-    healthOf(lastHud),
+    blocked ? '🔴 blocked by the site’s browser check' : healthOf(lastHud),
     `Badge: ${hud || '—'}`,
     `Page: ${url}`,
     `Up: ${ago(Date.now() - processStartedAt)} (browser ${ago(Date.now() - startedAt)}, ${stats.restarts} refreshes)`,
@@ -123,6 +128,31 @@ async function sendStatus(reason) {
     log('screenshot failed:', e.message);
   }
   if (!(shot && (await telegramPhoto(shot, caption)))) await telegram(caption);
+}
+
+// these are carried out by the userscript inside the page
+async function runCommand(name, arg) {
+  log(`[command] /${name} ${arg}`);
+  let reply = null;
+  try {
+    if (page && !page.isClosed() && !restarting) {
+      reply = await page.evaluate(([n, a]) => (window.__sgCommand ? window.__sgCommand(n, a) : null), [name, arg]);
+    }
+  } catch (e) {
+    log('command failed:', e.message);
+  }
+  await telegram(reply || 'The bot is still loading its page. Send that again in a minute.');
+}
+
+// a fresh browser, the same as the scheduled refresh, then a report on how it came up
+async function refreshCommand() {
+  log('[command] /refresh');
+  if (restarting) return telegram('Already refreshing.');
+  await telegram('Refreshing the browser. A report follows in about a minute.');
+  blockedChecks = 0;
+  await restart();
+  // long enough for the page to sign in and for the watchdog to look for the browser check
+  setTimeout(() => sendStatus('after /refresh'), REFRESH_REPORT_MS);
 }
 
 async function listenForCommands() {
@@ -152,6 +182,9 @@ async function listenForCommands() {
         const msg = u.message;
         if (!msg || String(msg.chat.id) !== String(TG_CHAT)) continue;
         if (/^\/status\b/i.test(msg.text || '')) sendStatus('on request');
+        const command = (msg.text || '').match(/^\/(retry|watchall|list|stop)(?:@\w+)?(?:\s+([\s\S]*))?$/i);
+        if (command) runCommand(command[1].toLowerCase(), command[2] || '');
+        if (/^\/refresh\b/i.test(msg.text || '')) refreshCommand();
       }
     } catch (e) {
       await new Promise((r) => setTimeout(r, 10000));
@@ -347,6 +380,35 @@ function busy() {
   return /AUTO LOGIN|RENEWING/.test(lastHud) && Date.now() - lastHudAt < 3 * 60 * 1000;
 }
 
+// A check that is still running can pass by itself, so only act when the page is still there later.
+// Two reloads, then tell the user and leave it: the scheduled refresh is the next try.
+async function checkBlocked() {
+  const text = await page.evaluate(() => `${document.title}\n${document.body ? document.body.innerText : ''}`);
+  if (!BLOCKED_RE.test(text)) {
+    blockedChecks = 0;
+    if (blocked) {
+      blocked = false;
+      announce('SubsGigs bot', 'The site let the bot back in.', 3);
+    }
+    return false;
+  }
+  blockedChecks += 1;
+  if (blockedChecks === 2 || blockedChecks === 3) {
+    log(`browser check page, reloading (${blockedChecks - 1}/2)`);
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 });
+  } else if (blockedChecks >= 4 && !blocked) {
+    blocked = true;
+    announce('SubsGigs bot blocked', 'The site could not verify the bot\'s browser, so it cannot save spots. Claim by hand for now.', 5);
+  }
+  return true;
+}
+
+function announce(title, text, priority) {
+  log(`[notify] ${title} — ${text}`);
+  telegram(`${title}\n${text}`);
+  ntfy(title, text, priority);
+}
+
 async function watchdog() {
   if (restarting) return;
   try {
@@ -362,6 +424,8 @@ async function watchdog() {
       await page.goto(START, { waitUntil: 'domcontentloaded', timeout: 60000 });
       return;
     }
+
+    if (await checkBlocked()) return;
 
     const url = new URL(page.url());
     const onSite = url.hostname === HOST;
